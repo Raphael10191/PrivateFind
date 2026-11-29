@@ -5,11 +5,14 @@ import base64
 import json
 import logging
 import re
+from time import monotonic
 from typing import get_args
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from app.core.config import Settings
+from app.shared.ai import deepseek
+from app.shared.ai import qwen_simple as simple
 from app.shared.ai.claude import COMPARE_SYSTEM, EXTRACT_SYSTEM
 from app.shared.ai.provider import (
     PHOTO_VERIFICATION_SYSTEM,
@@ -24,6 +27,7 @@ from app.shared.vocab import Category, Color, EvidenceType, Strength, category_k
 
 analysis_log = logging.getLogger("uvicorn.error")
 RESPONSE_ERRORS = (AIError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError)
+_simple_mode_cache: dict[tuple[str, str], tuple[bool, float]] = {}
 
 # Keep examples short and based on visible features from manufacturer references.
 # Apple: support.apple.com/en-us/108044, /109525, /108056, /108043, /102767.
@@ -157,6 +161,9 @@ class QwenProvider:
             "response_format": {"type": "json_object"},
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        hosted = deepseek.is_deepseek(self.base_url)
+        if hosted:
+            deepseek.prepare(body)
         try:
             response = self._request("POST", "/chat/completions", body)
         except HTTPError as exc:
@@ -165,8 +172,10 @@ class QwenProvider:
             exc.close()
             # Older vLLM servers may reject these structured-output options.
             body.pop("response_format")
-            body.pop("chat_template_kwargs")
+            body.pop("chat_template_kwargs", None)
             response = self._request("POST", "/chat/completions", body)
+        if hosted:
+            deepseek.log_usage(response)
         return _json_object(response["choices"][0]["message"]["content"] or "")
 
     async def _chat(self, system: str, content: list[dict]) -> dict:
@@ -185,7 +194,31 @@ class QwenProvider:
             for photo in photos[: self.max_photos]
         ]
 
+    async def _simple_mode(self) -> bool:
+        """True while the server runs a small backup model; see qwen_simple."""
+        if not self.base_url:
+            return False
+        key = (self.base_url, self.model)
+        cached = _simple_mode_cache.get(key)
+        if cached and cached[1] > monotonic():
+            return cached[0]
+        try:
+            models = await asyncio.wait_for(
+                asyncio.to_thread(self._request, "GET", "/models"), timeout=self.timeout
+            )
+            if not self.model:
+                self.model = models["data"][0]["id"]
+            small = simple.is_small(models, self.model)
+        except RESPONSE_ERRORS:
+            return False
+        if small and not (cached and cached[0]):
+            analysis_log.warning("[QWEN] Einfach-Modus aktiv: kleines Backup-Modell erkannt")
+        _simple_mode_cache[key] = (small, monotonic() + 60)
+        return small
+
     async def extract_attributes(self, photos: list[Photo], note: str) -> Extraction:
+        if await self._simple_mode():
+            return await simple.extract_attributes(self, photos, note)
         content = self._images(photos)
         content.append({"type": "text", "text": f"Finder's note: {note or '(none)'}"})
         try:
@@ -201,6 +234,8 @@ class QwenProvider:
         return result
 
     async def verify_photos(self, photos: list[Photo], description: str) -> list[PhotoFinding]:
+        if await self._simple_mode():
+            return await simple.verify_photos(self, photos, description)
         content = self._images(photos)
         content.append(
             {"type": "text", "text": json.dumps({"description": description}, ensure_ascii=False)}
@@ -214,6 +249,8 @@ class QwenProvider:
     async def compare_texts(self, query: str, candidates: list[str]) -> list[float]:
         if not candidates:
             return []
+        if await self._simple_mode():
+            return await simple.compare_texts(self, query, candidates)
         text = json.dumps({"lost": query, "found": candidates}, ensure_ascii=False)
         try:
             raw = await self._chat(COMPARE_SYSTEM + COMPARE_HINT, [{"type": "text", "text": text}])
